@@ -6,19 +6,17 @@
 
     const { view, timezone, points, start, end, ticks } = JSON.parse(source.textContent);
     const dayView = view === 'day';
-    const tickLabel = new Intl.DateTimeFormat('en-GB', dayView
-        ? { timeZone: timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
-        : { timeZone: timezone, day: 'numeric', month: 'short' });
+    const clock = { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
+    const date = { day: 'numeric', month: 'short' };
+    const tickLabel = new Intl.DateTimeFormat('en-GB', {
+        timeZone: timezone, ...(dayView ? clock : date),
+    });
     const tooltipLabel = new Intl.DateTimeFormat('en-GB', {
-        timeZone: timezone, weekday: 'short', day: 'numeric', month: 'short',
-        hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'short',
+        timeZone: timezone, weekday: 'short', ...date, ...clock, timeZoneName: 'short',
     });
     const decimal = new Intl.NumberFormat('en-GB', { maximumFractionDigits: 2 });
-    const ink = '#1c2d3b';
-    const axis = '#566a79';
     const grid = '#e8eef1';
     const teal = '#007e74';
-    const rose = '#b63d5c';
 
     const charts = [];
     let hoverTime = null;
@@ -53,7 +51,7 @@
 
     Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
     Chart.defaults.font.size = 11;
-    Chart.defaults.color = axis;
+    Chart.defaults.color = '#566a79';
 
     function values(metric) {
         return points.map(point => ({ x: point.x, y: point[metric] }));
@@ -71,7 +69,7 @@
             plugins: {
                 legend: { display: false },
                 tooltip: {
-                    backgroundColor: ink,
+                    backgroundColor: '#1c2d3b',
                     padding: 12,
                     displayColors: false,
                     filter: tooltipFilter,
@@ -121,57 +119,48 @@
         return value === null ? '—' : decimal.format(value) + unit;
     }
 
-    charts.push(new Chart(document.getElementById('latency-chart'), {
-        type: 'line',
-        plugins: [linkedCursor],
-        data: {
-            datasets: [
-                {
-                    label: 'Minimum',
-                    data: values('min'),
-                    borderWidth: 0,
-                    pointRadius: 0,
-                    pointHoverRadius: 0,
-                    order: 3,
-                },
-                {
-                    label: 'Min–max',
-                    data: values('max'),
-                    borderColor: 'rgba(0, 126, 116, 0.32)',
-                    borderWidth: 1,
-                    backgroundColor: 'rgba(0, 126, 116, 0.14)',
-                    pointRadius: 0,
-                    pointHoverRadius: 0,
-                    fill: 0,
-                    order: 2,
-                },
-                {
-                    label: 'Average',
-                    data: values('avg'),
-                    borderColor: teal,
-                    borderWidth: 2,
-                    pointRadius: 0,
-                    pointHoverRadius: 4,
-                    pointHoverBackgroundColor: teal,
-                    pointHoverBorderColor: '#fff',
-                    pointHoverBorderWidth: 2,
-                    order: 1,
-                },
-            ],
+    function addChart(id, type, datasets, options) {
+        charts.push(new Chart(document.getElementById(id), {
+            type, data: { datasets }, options, plugins: [linkedCursor],
+        }));
+    }
+
+    const band = { pointRadius: 0, pointHoverRadius: 0 };
+    const latencyDatasets = [
+        { ...band, label: 'Minimum', data: values('min'), borderWidth: 0, order: 3 },
+        {
+            ...band, label: 'Min–max', data: values('max'), fill: 0, order: 2,
+            borderColor: 'rgba(0, 126, 116, 0.32)',
+            backgroundColor: 'rgba(0, 126, 116, 0.14)',
+            borderWidth: 1,
         },
-        options: chartOptions(' ms', null, item => {
-            const point = points[item.dataIndex];
-            return item.datasetIndex === 1
-                ? 'Min–max: ' + formatted(point.min, ' ms') + ' – ' + formatted(point.max, ' ms')
-                : 'Average: ' + formatted(point.avg, ' ms');
-        }, item => item.datasetIndex !== 0),
-    }));
+        {
+            label: 'Average', data: values('avg'), order: 1,
+            borderColor: teal, borderWidth: 2,
+            // Show isolated readings where there is no line segment.
+            pointRadius: points.map((point, i) =>
+                point.avg !== null && points[i - 1]?.avg == null && points[i + 1]?.avg == null ? 2.5 : 0
+            ),
+            pointBackgroundColor: teal,
+            pointHoverRadius: 4,
+            pointHoverBackgroundColor: teal,
+            pointHoverBorderColor: '#fff',
+            pointHoverBorderWidth: 2,
+        },
+    ];
+    const latencyOptions = chartOptions(' ms', null, item => {
+        const { min, max, avg } = points[item.dataIndex];
+        return item.datasetIndex === 1
+            ? 'Min–max: ' + formatted(min, ' ms') + ' – ' + formatted(max, ' ms')
+            : 'Average: ' + formatted(avg, ' ms');
+    }, item => item.datasetIndex !== 0);
+    addChart('latency-chart', 'line', latencyDatasets, latencyOptions);
 
     const lossDatasets = [{
         label: 'Packet loss',
         data: values('loss'),
         backgroundColor: '#cf5475',
-        hoverBackgroundColor: rose,
+        hoverBackgroundColor: '#b63d5c',
         borderRadius: 2,
         maxBarThickness: 8,
         minBarLength: 1,
@@ -193,16 +182,12 @@
             order: 0,
         });
     }
-    charts.push(new Chart(document.getElementById('loss-chart'), {
-        type: 'bar',
-        plugins: [linkedCursor],
-        data: { datasets: lossDatasets },
-        options: chartOptions('%', 100, item => {
-            const point = points[item.dataIndex];
-            const loss = 'Packet loss: ' + formatted(point.loss, '%');
-            return dayView ? loss : [loss, 'Worst interval: ' + formatted(point.peakLoss, '%')];
-        }, item => item.datasetIndex === 0),
-    }));
+    const lossOptions = chartOptions('%', 100, item => {
+        const { loss, peakLoss } = points[item.dataIndex];
+        const label = 'Packet loss: ' + formatted(loss, '%');
+        return dayView ? label : [label, 'Worst interval: ' + formatted(peakLoss, '%')];
+    }, item => item.datasetIndex === 0);
+    addChart('loss-chart', 'bar', lossDatasets, lossOptions);
 
     window.addEventListener('beforeprint', () => {
         hoverTime = null;

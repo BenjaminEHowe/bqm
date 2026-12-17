@@ -1,5 +1,7 @@
 .bqm-tools
+.venv
 .venv312
+__pycache__/
 awstats
 bqm-dashboard-config.php
 collector.env

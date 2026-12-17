@@ -1,135 +1,103 @@
 # thinkbroadband BQM
 
-The Python job downloads each configured share CSV, validates its structure and date, archives the original bytes to S3, and imports the readings into MySQL. A second command accepts an existing history export.
+The Python collector archives Broadband Quality Monitor CSVs in S3 and imports them into MySQL. The [PHP dashboard](#dashboard) charts latency and packet loss.
 
-The PHP dashboard reads the same database and displays daily, weekly and monthly latency and packet-loss charts.
+## Collector setup
 
-[Set up the collector](#set-up-mysql-and-the-collector) · [Install the dashboard](#install-the-dashboard-on-directadmin)
+Use Python 3.9+ on Unix. Keep the collector, credentials and spool outside the document root. From the repository root, create a virtual environment and a private copy of [collector-example.env](collector-example.env).
 
-## Set up MySQL and the collector
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+test -e collector.env || install -m 600 collector-example.env collector.env
+```
 
-The collector setup uses `schema.sql`, `bqm_collect.py` and `requirements.txt` from the project outputs.
+See [shared hosting](#shared-hosting) if Python or pip is unavailable.
 
-1. Create a database in DirectAdmin and run `schema.sql` there. Use InnoDB and give the collector account SELECT, INSERT and UPDATE on these tables. Keep the collector files, environment file and spool outside the site’s public document root.
-2. Add one row for each **Share CSV for Yesterday** URL. Use a distinct name for each probe source you collect. Generate a fresh ULID for each row with `python3 bqm_collect.py new-id` and paste it in place of the example ID. Set `collect_from` to the first date you expect this collector to cover. If you're starting today with no backfill, that's yesterday's date. [ULID specification](https://github.com/ulid/spec)
+### MySQL
 
-   ```sql
-   INSERT INTO bqms (id, name, csv_url, source_timezone, collect_from)
-   VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV', 'Home (London)',
-           'PASTE_THE_SHARE_CSV_URL', 'Europe/London', '2026-12-15');
-   ```
+Create a database, run [schema.sql](schema.sql) and grant the collector SELECT, INSERT and UPDATE on the three tables.
 
-   `source_timezone` describes timestamps without an explicit offset in that feed. Verify it with a summer or clock-change export. The December example shared in this conversation doesn't distinguish UTC from UK local time. The collector checks the UK publication schedule independently of this setting. Rename monitors by updating `name` and pause collection by setting `enabled = FALSE`. Keep the ID stable and keep a copy of the registry with your database backups.
-3. Install the dependencies with Python 3.9 or newer on the host.
+For each **Share CSV for Yesterday** URL, run `.venv/bin/python bqm_collect.py new-id` and substitute the generated ID and monitor details below.
 
-   ```sh
-   python3 -m venv .venv
-   .venv/bin/python -m pip install -r requirements.txt
-   ```
+```sql
+INSERT INTO bqms (id, name, csv_url, source_timezone, collect_from)
+VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV', 'Home', 'PASTE_SHARE_CSV_URL',
+        'Europe/London', '2026-12-15');
+```
 
-   On Python 3.9, pip selects a compatible Boto3 release. AWS ended support for Python 3.9 in newer Boto3 releases. [Boto3 Python support](https://pypi.org/project/boto3/)
+- `collect_from` starts coverage. Use yesterday to start without a backfill.
+- `source_timezone` defines day boundaries and applies to timestamps without offsets. Check a summer export to distinguish UK local time from UTC.
+- Keep IDs stable and back up `bqms`. Edit `name` to rename a monitor or set `enabled = FALSE` to pause scheduled collection.
 
-   If creating the environment fails at `ensurepip` on Python 3.9, rerun it with `--without-pip` and install pip from the Python Packaging Authority's 3.9 bootstrap. This works in the existing `.venv` directory. [pip installation documentation](https://pip.pypa.io/en/stable/installation/#get-pip-py)
+### Storage and credentials
 
-   ```sh
-   python3 -m venv --without-pip .venv &&
-   curl -fsSL https://bootstrap.pypa.io/pip/3.9/get-pip.py -o .venv/get-pip.py &&
-   .venv/bin/python .venv/get-pip.py &&
-   .venv/bin/python -m pip install -r requirements.txt
-   ```
+Edit `collector.env` with MySQL settings, a private S3 bucket, signing region and an absolute spool path shared by all runs. Single-quote shell metacharacters. Configure [AWS credentials](https://docs.aws.amazon.com/boto3/latest/guide/credentials.html) for the cron account.
 
-   If your host has an older system Python, use uv to download Python 3.12 and create a separate environment. Run these commands from the collector directory. They install the tools and interpreter inside that directory. [Installing managed Python with uv](https://docs.astral.sh/uv/guides/install-python/)
-
-   ```sh
-   mkdir -p .bqm-tools &&
-   curl -fsSL https://astral.sh/uv/install.sh -o .bqm-tools/uv-install.sh &&
-   UV_UNMANAGED_INSTALL="$PWD/.bqm-tools" sh .bqm-tools/uv-install.sh &&
-   UV_CONCURRENT_INSTALLS=1 UV_CONCURRENT_CACHE_READS=1 \
-   UV_CACHE_DIR="$PWD/.bqm-tools/cache" UV_PYTHON_INSTALL_DIR="$PWD/.bqm-tools/python" \
-     .bqm-tools/uv venv --managed-python --python 3.12 .venv312 &&
-   UV_CONCURRENT_INSTALLS=1 UV_CONCURRENT_CACHE_READS=1 \
-   UV_CACHE_DIR="$PWD/.bqm-tools/cache" \
-     .bqm-tools/uv pip install --python .venv312/bin/python -r requirements.txt &&
-   .venv312/bin/python --version
-   ```
-
-   These concurrency settings limit uv's install and cache workers on shared hosting. If uv previously stopped partway through creating `.venv312`, rerun the two uv commands with `--allow-existing` on the `uv venv` command to reuse that directory. Use `.venv312/bin/python` in the collector commands below. [uv concurrency settings](https://docs.astral.sh/uv/reference/environment/#uv_concurrent_installs)
-
-4. Create a private, dedicated S3 bucket and configure standard AWS SDK credentials for the account that runs Cron. Grant `s3:ListBucket` on the bucket and `s3:GetObject` and `s3:PutObject` on its objects. A bucket using a customer-managed KMS key also needs corresponding KMS permissions. [Boto3 credentials](https://docs.aws.amazon.com/boto3/latest/guide/credentials.html)
-5. Create a shell-readable file such as `collector.env` with owner-only permissions. Single-quote literal values with shell metacharacters. Use the same absolute spool path for all runs.
-
-   ```sh
-   BQM_DB_HOST=localhost
-   BQM_DB_PORT=3306
-   # BQM_DB_SOCKET='/path/to/mysql.sock'  # For a local Unix socket, if needed.
-   BQM_DB_NAME='account_bqm'
-   BQM_DB_USER='account_bqm'
-   BQM_DB_PASSWORD='replace-with-your-password'
-   BQM_S3_BUCKET='your-bucket'
-   # BQM_S3_ENDPOINT_URL='https://s3.storage-provider.example'
-   # BQM_S3_ADDRESSING_STYLE='path'
-   BQM_SPOOL_DIR='/home/account/bqm/spool'
-   AWS_DEFAULT_REGION='eu-west-2'
-   # Uncomment these for access keys issued by your S3 provider.
-   # AWS_ACCESS_KEY_ID='your-access-key-id'
-   # AWS_SECRET_ACCESS_KEY='your-secret-access-key'
-   # AWS_SESSION_TOKEN='your-session-token'  # Temporary credentials only.
-   # AWS_PROFILE='bqm-collector'  # If using a named AWS profile.
-   ```
-
-   Object keys start with the monitor ULID, for example `01ARZ3NDEKTSV4RRFFQ69G5FAV/daily/2026-12-15.csv` and `01ARZ3NDEKTSV4RRFFQ69G5FAV/backfill/<sha256>.csv`.
-
-   For path-style S3, set `BQM_S3_ADDRESSING_STYLE='path'` and use your provider's base S3 API URL as `BQM_S3_ENDPOINT_URL`. Supply the bucket separately with `BQM_S3_BUCKET`. Requests then use `https://endpoint/bucket/key`. Use the signing region specified by the provider. The archive requires ListObjectsV2, GetObject and PutObject with an SHA-256 checksum and the `If-None-Match: *` condition. [Botocore addressing styles](https://docs.aws.amazon.com/botocore/latest/reference/config.html) · [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+Grant `s3:ListBucket` on the bucket and `s3:GetObject` and `s3:PutObject` on its objects, plus any required KMS permissions. For path-style storage, uncomment the endpoint and addressing style in the example. Omit the bucket from the endpoint. The provider must support ListObjectsV2, SHA-256 checksums and [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) with `If-None-Match: *`.
 
 ## Schedule and run
 
-Run the following command manually once, then use it in DirectAdmin Cron. Replace the directory with the absolute path on your server.
+Adjust the path, test manually, then add this command to DirectAdmin Cron.
 
 ```sh
 cd /home/account/bqm && set -a && . ./collector.env && set +a && .venv/bin/python bqm_collect.py collect
 ```
 
-Set minute `0` and hours `3,9,15,21` if the cron scheduler uses UK local time. The later runs retry failures on the same day. If your scheduler uses another timezone, choose hours inside the UK download window of 00:30 through the end of the day. The script calculates the publication date in `Europe/London`. Cron needs a way to surface output, such as its configured email or your existing job logging. Exit status 1 means a failed import, a missing date, or incomplete coverage.
+Yesterday’s download window runs from 00:30 to midnight in `Europe/London`. Schedule retries, for example at 03:00, 09:00, 15:00 and 21:00 UK time. Capture cron output. Exit status 1 means failure or incomplete coverage. For diagnostics, use `--verbose collect`.
 
-Routine runs log import results and problems. For troubleshooting, add `--verbose` before the subcommand to see each operation. You can bound a diagnostic run on Linux with the command below. Exit status 124 means the process reached the time limit. Use the venv path you installed.
+## Recovery and backfill
+
+The next run retries failed uploads from the spool and failed daily imports from S3. It logs missing dates. For partial days, check `bqm_import_days` for `sample_count < expected_count`.
+
+Download a CSV from **Details & History**. In the collector directory, use the monitor’s ID and your file path.
 
 ```sh
 set -a && . ./collector.env && set +a &&
-timeout --kill-after=10s 3m .venv312/bin/python bqm_collect.py --verbose collect
+.venv/bin/python bqm_collect.py backfill 01ARZ3NDEKTSV4RRFFQ69G5FAV /path/to/history.csv
 ```
 
-For a date the rolling share URL can no longer supply, download the BQM’s CSV from **Details & History**, load the same environment, and run the backfill command with the BQM's ULID.
+Each day commits separately. Rerun to resume. S3 retains the original CSVs, including `Score`, under `<id>/daily/YYYY-MM-DD.csv` (2 MiB limit) or `<id>/backfill/<sha256>.csv` (64 MiB limit).
+
+Daily and history files can fill each other’s gaps. Overlaps must agree, except that missing rejected-poll counts can be supplied later. Readings must follow the same 100-second cadence. UK days expect 864 readings, 828 in spring and 900 in autumn on clock-change days. Repeated times need explicit offsets or a unique UTC sequence in file order.
+
+## Dashboard
+
+1. Enable PHP 8.1+ and PDO MySQL. Upload the contents of [public_html/](public_html/) to the document root.
+2. Copy [bqm-dashboard-config-example.php](bqm-dashboard-config-example.php) to `bqm-dashboard-config.php` one directory above the document root, or set `BQM_DASHBOARD_CONFIG` to its absolute path. Give PHP read access and use a database user with SELECT on `bqms` and `bqm_readings`.
+3. Restrict site access if the graphs are private. Open the domain to view or print the charts on A4 landscape.
+
+The display timezone defaults to `Europe/London`. Daily charts show individual readings, Monday–Sunday weeks use 15-minute intervals and months use hourly intervals. Gaps indicate missing data.
+
+- Latency shows the mean of interval averages and the min–max range. Intervals without replies contribute no latency.
+- Packet loss divides total lost polls by total sent. Dots mark worse individual intervals on weekly and monthly charts.
+
+## Offline tests
 
 ```sh
-cd /home/account/bqm && set -a && . ./collector.env && set +a && .venv/bin/python bqm_collect.py backfill 01ARZ3NDEKTSV4RRFFQ69G5FAV /path/to/history.csv
+python3 -m unittest discover -s tests
+php tests/dashboard.php
 ```
 
-The backfill command archives the original file under its SHA-256 and processes each date in its own transaction. Rerun the same command to resume. If the local file is gone, retrieve it from the S3 key logged by the backfill command. It can fill dates already partly covered by the daily feed. An overlapping value that differs from a stored reading is reported for review. The historical export can also fill in a previously unavailable rejected-poll count. The CSV size limits are 2 MiB per daily file and 64 MiB per history file.
+## Shared hosting
 
-## Recovery and date handling
+If Python 3.9 lacks `ensurepip`, bootstrap pip in the virtual environment.
 
-- **An upload fails.** The original download stays in the spool. Any later run can upload it, including after the share link rolls forward.
-- **An import fails after upload.** The next run replays the S3 object. The archive is write-once at its daily key using an S3 conditional write. MySQL commits the readings and the day's import record together. [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
-- **No file was collected before the link rolled forward.** The job logs the missing date ranges. Use the history command when thinkbroadband can supply those dates. Imported partial days are visible in `bqm_import_days` where `sample_count < expected_count`. [thinkbroadband historical and daily exports](https://www.thinkbroadband.com/news/new-features-broadband-quality-monitor-bqm)
-- **The clocks change.** The script uses the export timezone to calculate day boundaries and uses a CSV timestamp’s explicit offset when available. It resolves repeated local times using row order and the 100-second cadence if there is exactly one valid UTC sequence. UK spring, regular and autumn days expect 828, 864 and 900 samples respectively. Unresolvable files stay in S3 for recovery from a corrected export. [thinkbroadband clock-change discussion](https://forums.thinkbroadband.com/bqm/4791015-missing-data-early-sunday-morning.html?fpart=all)
+```sh
+python3 -m venv --without-pip .venv &&
+curl -fsSL https://bootstrap.pypa.io/pip/3.9/get-pip.py -o .venv/get-pip.py &&
+.venv/bin/python .venv/get-pip.py &&
+.venv/bin/python -m pip install -r requirements.txt
+```
 
-The database preserves sent, lost and optional rejected poll counts and all three latency columns in nanoseconds. `Score` is retained in the original S3 file.
+For older hosts, install [uv](https://docs.astral.sh/uv/guides/install-python/) and Python 3.12 locally with limited concurrency. Substitute `.venv312` for `.venv` in the commands above.
 
-## Install the dashboard on DirectAdmin
-
-The dashboard ZIP is for an existing BQM database. If you are setting up the database for the first time, follow the collector setup above.
-
-1. Select PHP 8.1 or newer with the PDO MySQL extension enabled.
-2. Upload the contents of the packaged **public_html/** directory to your domain's **public_html/**. Keep the files together in that directory.
-3. Copy the [dashboard config template](dashboard/bqm-dashboard-config.example.php) to **bqm-dashboard-config.php** in the domain directory immediately above the document root. For example, if the document root is **/home/account/domains/example.com/public_html**, put the config in **/home/account/domains/example.com/bqm-dashboard-config.php**. Fill in the MySQL credentials for the BQM database. Give the PHP account read access to the config and use a database user with SELECT access to **bqms** and **bqm_readings**. For a custom config location, set **BQM_DASHBOARD_CONFIG** in PHP's environment to the absolute path.
-4. Open the domain's root URL. Use the site's usual access controls if the graphs are private.
-
-The dashboard queries by `bqm_id` and a half-open range on `sampled_at_utc`. Its display timezone defaults to **Europe/London** and sets calendar boundaries and labels independently of the collector's source timezone. Chart.js is bundled locally, so the browser loads the dashboard and charts from the same site.
-
-### Reading the graphs
-
-- A **daily** view shows the original readings. A **weekly** view groups readings into 15-minute intervals for Monday through Sunday. A **monthly** view groups readings into hourly intervals for the selected calendar month.
-- The latency line is the mean of the available per-interval averages. The band spans the lowest minimum to the highest maximum. Intervals with no successful replies have no latency measurement.
-- Packet-loss bars divide total lost polls by total sent polls. In weekly and monthly views, a separate dot marks the worst original interval when it exceeds the bar's value. Missing readings are displayed as gaps.
-
-Use the browser’s Print command to print the selected period. The monitor heading, summary and both charts fit on one A4 landscape page without a page background fill.
+```sh
+mkdir -p .bqm-tools &&
+curl -fsSL https://astral.sh/uv/install.sh -o .bqm-tools/uv-install.sh &&
+UV_UNMANAGED_INSTALL="$PWD/.bqm-tools" sh .bqm-tools/uv-install.sh &&
+export UV_CONCURRENT_INSTALLS=1 UV_CONCURRENT_CACHE_READS=1 \
+       UV_CACHE_DIR="$PWD/.bqm-tools/cache" UV_PYTHON_INSTALL_DIR="$PWD/.bqm-tools/python" &&
+.bqm-tools/uv venv --managed-python --python 3.12 .venv312 &&
+.bqm-tools/uv pip install --python .venv312/bin/python -r requirements.txt
+```

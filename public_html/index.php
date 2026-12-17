@@ -2,11 +2,8 @@
 
 declare(strict_types=1);
 
-const VIEWS = [
-    'day' => ['name' => 'Daily', 'step' => 100, 'resolution' => '100-second intervals'],
-    'week' => ['name' => 'Weekly', 'step' => 900, 'resolution' => '15-minute intervals'],
-    'month' => ['name' => 'Monthly', 'step' => 3600, 'resolution' => 'Hourly intervals'],
-];
+ini_set('display_errors', '0');
+require_once __DIR__ . '/series.php';
 
 function h(string $text): string
 {
@@ -69,53 +66,6 @@ function connectDatabase(array $config): PDO
     ]);
 }
 
-function selectedDate(?string $value, DateTimeImmutable $fallback): DateTimeImmutable
-{
-    if ($value === null || $value === '') {
-        return $fallback->setTime(0, 0);
-    }
-
-    if (!preg_match('/\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z/', $value)) {
-        throw new InvalidArgumentException('Choose a valid calendar date.');
-    }
-    $date = DateTimeImmutable::createFromFormat('!Y-m-d', $value, $fallback->getTimezone());
-    if ($date === false || $date->format('Y-m-d') !== $value) {
-        throw new InvalidArgumentException('Choose a valid calendar date.');
-    }
-
-    return $date;
-}
-
-function dateRange(DateTimeImmutable $anchor, string $view): array
-{
-    [$start, $duration] = match ($view) {
-        'day' => [$anchor, new DateInterval('P1D')],
-        'week' => [$anchor->modify('monday this week'), new DateInterval('P1W')],
-        'month' => [$anchor->modify('first day of this month'), new DateInterval('P1M')],
-    };
-    return [$start, $start->add($duration), $start->sub($duration)];
-}
-
-function rangeTitle(DateTimeImmutable $start, DateTimeImmutable $end, string $view): string
-{
-    if ($view === 'day') {
-        return $start->format('j F Y');
-    }
-    if ($view === 'month') {
-        return $start->format('F Y');
-    }
-
-    $last = $end->modify('-1 day');
-    $startFormat = $start->format('Y') !== $last->format('Y') ? 'j M Y'
-        : ($start->format('m') === $last->format('m') ? 'j' : 'j M');
-    return $start->format($startFormat) . ' – ' . $last->format('j M Y');
-}
-
-function utcSqlDate(DateTimeImmutable $date): string
-{
-    return $date->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
-}
-
 function readingsForRange(PDO $db, string $id, DateTimeImmutable $start, DateTimeImmutable $end): PDOStatement
 {
     $query = $db->prepare(
@@ -129,117 +79,18 @@ function readingsForRange(PDO $db, string $id, DateTimeImmutable $start, DateTim
     return $query;
 }
 
-function emptyStats(): array
+function metricHtml(?float $value, string $unit): string
 {
-    return [
-        'count' => 0, 'sent' => 0, 'lost' => 0, 'peakLoss' => null,
-        'latencySum' => 0.0, 'latencyCount' => 0, 'min' => null, 'max' => null,
-    ];
+    return $value === null ? '—' : number_format($value, 2) . ' <span>' . h($unit) . '</span>';
 }
 
-function addReading(array &$stats, array $row): void
-{
-    $sent = (int) $row['sent_polls'];
-    $lost = (int) $row['lost_polls'];
-    $stats['count']++;
-    $stats['sent'] += $sent;
-    $stats['lost'] += $lost;
-    if ($sent > 0) {
-        $stats['peakLoss'] = max($stats['peakLoss'] ?? 0, 100 * $lost / $sent);
-    }
-
-    // An interval with no successful replies has no measured latency.
-    if ($sent <= $lost) {
-        return;
-    }
-    if ($row['avg_latency_ns'] !== null) {
-        $stats['latencySum'] += (float) $row['avg_latency_ns'];
-        $stats['latencyCount']++;
-    }
-    if ($row['min_latency_ns'] !== null) {
-        $minimum = (float) $row['min_latency_ns'];
-        $stats['min'] = min($stats['min'] ?? $minimum, $minimum);
-    }
-    if ($row['max_latency_ns'] !== null) {
-        $maximum = (float) $row['max_latency_ns'];
-        $stats['max'] = max($stats['max'] ?? $maximum, $maximum);
-    }
-}
-
-function metrics(array $stats): array
-{
-    return [
-        'count' => $stats['count'],
-        'min' => $stats['min'] === null ? null : $stats['min'] / 1_000_000,
-        'avg' => $stats['latencyCount'] ? $stats['latencySum'] / $stats['latencyCount'] / 1_000_000 : null,
-        'max' => $stats['max'] === null ? null : $stats['max'] / 1_000_000,
-        'loss' => $stats['sent'] ? 100 * $stats['lost'] / $stats['sent'] : null,
-        'peakLoss' => $stats['peakLoss'],
-    ];
-}
-
-function makeSeries(PDOStatement $rows, DateTimeImmutable $start, DateTimeImmutable $end, int $step): array
-{
-    $first = $start->getTimestamp();
-    $endTime = $end->getTimestamp();
-    $utc = new DateTimeZone('UTC');
-    $slots = [];
-    $total = emptyStats();
-
-    while ($row = $rows->fetch()) {
-        $time = (new DateTimeImmutable($row['sampled_at_utc'], $utc))->getTimestamp();
-        $slot = intdiv($time - $first, $step);
-        if (!isset($slots[$slot])) {
-            $slots[$slot] = [
-                'time' => $step === 100 ? $time : $first + $slot * $step,
-                'stats' => emptyStats(),
-            ];
-        }
-        addReading($slots[$slot]['stats'], $row);
-        addReading($total, $row);
-    }
-
-    $points = [];
-    $empty = metrics(emptyStats());
-    for ($offset = 0, $time = $first; $time < $endTime; $offset++, $time += $step) {
-        $point = $slots[$offset] ?? null;
-        $points[] = $point === null
-            ? ['x' => $time * 1000, ...$empty]
-            : ['x' => $point['time'] * 1000, ...metrics($point['stats'])];
-    }
-
-    return [$points, metrics($total)];
-}
-
-function chartTicks(DateTimeImmutable $start, DateTimeImmutable $end, string $view): array
-{
-    $increment = match ($view) {
-        'day' => '+4 hours',
-        'week' => '+1 day',
-        'month' => '+5 days',
-    };
-    $ticks = [];
-    for ($date = $start; $date < $end; $date = $date->modify($increment)) {
-        $ticks[] = $date->getTimestamp() * 1000;
-    }
-    return $ticks;
-}
-
-function formatMetric(?float $value, int $precision = 2): string
-{
-    return $value === null ? '—' : number_format($value, $precision);
-}
-
-ini_set('display_errors', '0');
 header('Cache-Control: private, no-store');
 header('X-Content-Type-Options: nosniff');
 header("Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; "
     . "img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
 
 $error = null;
-$monitor = null;
 $chart = null;
-$summary = null;
 $latest = null;
 $title = 'Broadband Quality';
 try {
@@ -256,27 +107,14 @@ try {
 
     $config = loadConfig();
     $zone = new DateTimeZone($config['display_timezone'] ?? 'Europe/London');
-    $today = new DateTimeImmutable('today', $zone);
     $db = connectDatabase($config['database']);
-    $monitors = $db->query('SELECT id, name FROM bqms ORDER BY name, id')->fetchAll();
-    if ($id === null) {
-        $monitor = $monitors[0] ?? null;
-    } else {
-        foreach ($monitors as $candidate) {
-            if ($candidate['id'] === $id) {
-                $monitor = $candidate;
-                break;
-            }
-        }
-        if ($monitor === null) {
-            http_response_code(404);
-            $error = 'This monitor was not found.';
-        }
-    }
-
-    if ($monitor !== null) {
-        $id = $monitor['id'];
-        $title = $monitor['name'];
+    $monitors = $db->query('SELECT id, name FROM bqms ORDER BY name, id')->fetchAll(PDO::FETCH_KEY_PAIR);
+    $id ??= array_key_first($monitors);
+    if ($id !== null && !isset($monitors[$id])) {
+        http_response_code(404);
+        $error = 'This monitor was not found.';
+    } elseif ($id !== null) {
+        $title = $monitors[$id];
         $query = $db->prepare(
             'SELECT sampled_at_utc FROM bqm_readings WHERE bqm_id = :id ORDER BY sampled_at_utc DESC LIMIT 1'
         );
@@ -286,12 +124,12 @@ try {
             $latest = (new DateTimeImmutable($lastSample, new DateTimeZone('UTC')))->setTimezone($zone);
         }
 
-        $anchor = selectedDate($dateInput, $latest ?? $today);
+        $anchor = selectedDate($dateInput, $latest ?? new DateTimeImmutable('today', $zone));
         [$start, $end, $previous] = dateRange($anchor, $view);
         $period = rangeTitle($start, $end, $view);
         $parameters = ['bqm' => $id, 'view' => $view, 'date' => $anchor->format('Y-m-d')];
         $rows = readingsForRange($db, $id, $start, $end);
-        [$points, $summary] = makeSeries($rows, $start, $end, VIEWS[$view]['step']);
+        [$points, $summary] = makeSeries($rows, $start, $end, $view);
         if ($summary['count'] > 0) {
             $chart = json_encode([
                 'view' => $view, 'timezone' => $zone->getName(), 'points' => $points,
@@ -343,7 +181,7 @@ try {
         <p><?= h($error) ?></p>
         <a class="button" href="?">Back to dashboard</a>
     </section>
-<?php elseif ($monitor === null): ?>
+<?php elseif ($id === null): ?>
     <section class="notice">
         <h1>No monitors configured</h1>
         <p>Add a monitor to the <code>bqms</code> table to start viewing its readings.</p>
@@ -360,8 +198,8 @@ try {
             <label for="bqm-select">Monitor</label>
             <div class="control-row">
                 <select id="bqm-select" name="bqm">
-<?php foreach ($monitors as $option): ?>
-                    <option value="<?= h($option['id']) ?>"<?= $option['id'] === $id ? ' selected' : '' ?>><?= h($option['name']) ?></option>
+<?php foreach ($monitors as $monitorId => $name): ?>
+                    <option value="<?= h($monitorId) ?>"<?= $monitorId === $id ? ' selected' : '' ?>><?= h($name) ?></option>
 <?php endforeach; ?>
                 </select>
                 <button class="button button-compact" type="submit">View</button>
@@ -403,15 +241,15 @@ try {
     <dl class="summary" aria-label="Selected period summary">
         <div class="stat">
             <dt>Average latency</dt>
-            <dd><?= h(formatMetric($summary['avg'])) ?><?= $summary['avg'] !== null ? ' <span>ms</span>' : '' ?></dd>
+            <dd><?= metricHtml($summary['avg'], 'ms') ?></dd>
         </div>
         <div class="stat">
             <dt>Peak latency</dt>
-            <dd><?= h(formatMetric($summary['max'])) ?><?= $summary['max'] !== null ? ' <span>ms</span>' : '' ?></dd>
+            <dd><?= metricHtml($summary['max'], 'ms') ?></dd>
         </div>
         <div class="stat stat-loss">
             <dt>Packet loss</dt>
-            <dd><?= h(formatMetric($summary['loss'])) ?><?= $summary['loss'] !== null ? ' <span>%</span>' : '' ?></dd>
+            <dd><?= metricHtml($summary['loss'], '%') ?></dd>
         </div>
         <div class="stat">
             <dt>Intervals recorded</dt>

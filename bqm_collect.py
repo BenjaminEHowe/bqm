@@ -19,7 +19,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from time import time_ns
 from typing import Optional
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
@@ -33,10 +33,8 @@ MAX_INT = 2**32 - 1
 MAX_BIGINT = 2**64 - 1
 ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 ULID_PATTERN = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}", re.ASCII | re.IGNORECASE)
-REQUIRED_COLUMNS = {
-    "Timestamp", "Sent Polls", "Lost Polls", "Min Latency (ns)",
-    "Ave Latency (ns)", "Max Latency (ns)",
-}
+LATENCY_COLUMNS = ("Min Latency (ns)", "Ave Latency (ns)", "Max Latency (ns)")
+REQUIRED_COLUMNS = {"Timestamp", "Sent Polls", "Lost Polls", *LATENCY_COLUMNS}
 SAMPLE_COLUMNS = (
     "sent_polls, lost_polls, rejected_polls, min_latency_ns, "
     "avg_latency_ns, max_latency_ns"
@@ -84,9 +82,10 @@ def ulid_argument(value):
 
 
 def number(value, maximum, *, optional=False):
-    if optional and (value is None or not value.strip()):
+    value = (value or "").strip()
+    if optional and not value:
         return None
-    if not value or not re.fullmatch(r"[0-9]+", value.strip()):
+    if not re.fullmatch(r"[0-9]+", value):
         raise DataError("expected a nonnegative integer")
     result = int(value)
     if result > maximum:
@@ -104,10 +103,10 @@ def parse_csv(raw, zone):
             raise DataError("unexpected CSV headers")
         for row in reader:
             try:
-                if None in row or any(value is None for value in row.values()):
+                if None in row or None in row.values():
                     raise DataError("wrong number of columns")
                 stamp = row["Timestamp"].strip()
-                if len(stamp) < 19 or stamp[10] not in " T":
+                if not re.match(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}", stamp):
                     raise DataError("expected an ISO timestamp with seconds")
                 if stamp.endswith("Z"):
                     stamp = stamp[:-1] + "+00:00"
@@ -119,13 +118,8 @@ def parse_csv(raw, zone):
                 rejected = number(row.get("Rejected Polls"), MAX_INT, optional=True)
                 if lost > sent:
                     raise DataError("lost polls exceed sent polls")
-                minimum, average, maximum = (
-                    number(row[column], MAX_BIGINT, optional=True)
-                    for column in ("Min Latency (ns)", "Ave Latency (ns)", "Max Latency (ns)")
-                )
-                groups[source_date].append(
-                    Reading(stamp, (sent, lost, rejected, minimum, average, maximum))
-                )
+                latency = [number(row[col], MAX_BIGINT, optional=True) for col in LATENCY_COLUMNS]
+                groups[source_date].append(Reading(stamp, (sent, lost, rejected, *latency)))
             except ValueError as exc:
                 raise DataError(f"CSV line {reader.line_num}: {exc}") from exc
     except (UnicodeDecodeError, csv.Error) as exc:
@@ -144,43 +138,37 @@ def utc_candidates(stamp, zone):
         instant = aware.astimezone(UTC)
         if instant.astimezone(zone).replace(tzinfo=None) == stamp:
             candidates.add(instant)
-    return tuple(sorted(candidates))
+    return sorted(candidates)
+
+
+def follows(earlier, later):
+    return later > earlier and (later - earlier) % INTERVAL == timedelta(0)
 
 
 def resolve_day(readings, zone):
-    """Find the unique chronological sequence through any repeated local hour."""
-    candidates = [utc_candidates(reading.timestamp, zone) for reading in readings]
-    if any(not options for options in candidates):
-        raise DataError("timestamp falls in a skipped local hour")
-    if all(len(options) == 1 for options in candidates):
-        times = [options[0] for options in candidates]
-        if any(right <= left or (right - left) % INTERVAL for left, right in zip(times, times[1:])):
-            raise DataError("timestamps are out of order or off the 100-second cadence")
-    else:
-        # Each layer records the number of paths (capped at two) to an instant
-        # and the predecessor to follow when that path is unique.
-        layers = [{instant: (1, None) for instant in candidates[0]}]
-        for options in candidates[1:]:
-            layer = {}
-            for instant in options:
-                parents = [
-                    previous for previous in layers[-1]
-                    if instant > previous and (instant - previous) % INTERVAL == timedelta(0)
-                ]
-                if parents:
-                    count = min(2, sum(layers[-1][parent][0] for parent in parents))
-                    layer[instant] = (count, parents[0] if count == 1 else None)
-            layers.append(layer)
-        if sum(count for count, _ in layers[-1].values()) != 1:
+    """Keep reachable UTC times, then trace the unique sequence backwards."""
+    candidates = []
+    for reading in readings:
+        options = utc_candidates(reading.timestamp, zone)
+        if not options:
+            raise DataError("timestamp falls in a skipped local hour")
+        if candidates:
+            options = [t for t in options if any(follows(prev, t) for prev in candidates[-1])]
+            if not options:
+                raise DataError("timestamps are out of order or off the 100-second cadence")
+        candidates.append(options)
+
+    samples = []
+    following = None
+    for reading, options in zip(reversed(readings), reversed(candidates)):
+        if len(options) > 1 and following is not None:
+            options = [t for t in options if follows(t, following)]
+        if len(options) != 1:
             raise DataError("clock-change timestamps cannot be resolved uniquely in file order")
-        instant = next(iter(layers[-1]))
-        times = []
-        for layer in reversed(layers):
-            times.append(instant)
-            _, instant = layer[instant]
-        times.reverse()
-    return [(instant.replace(tzinfo=None), *reading.values)
-            for instant, reading in zip(times, readings)]
+        following = options[0]
+        samples.append((following.replace(tzinfo=None), *reading.values))
+    samples.reverse()
+    return samples
 
 
 def expected_samples(day, zone):
@@ -227,24 +215,24 @@ def download(url):
             return checked_read(response, DAILY_LIMIT)
     except HTTPError as exc:
         raise DataError(f"thinkbroadband returned HTTP {exc.code}") from None
-    except (URLError, TimeoutError, OSError) as exc:
+    except OSError as exc:
         raise DataError(f"thinkbroadband download failed ({type(exc).__name__})") from None
 
 
+@dataclass
 class Archive:
-    def __init__(self, client, bucket):
-        self.client = client
-        self.bucket = bucket
+    client: object
+    bucket: str
 
-    def daily_directory(self, monitor):
+    def daily_prefix(self, monitor):
         return f"{monitor.id}/daily/"
 
     def daily_key(self, monitor, day):
-        return f"{self.daily_directory(monitor)}{day.isoformat()}.csv"
+        return f"{self.daily_prefix(monitor)}{day}.csv"
 
     def daily_keys(self, monitor):
         pages = self.client.get_paginator("list_objects_v2")
-        for page in pages.paginate(Bucket=self.bucket, Prefix=self.daily_directory(monitor)):
+        for page in pages.paginate(Bucket=self.bucket, Prefix=self.daily_prefix(monitor)):
             for item in page.get("Contents", []):
                 yield item["Key"]
 
@@ -286,14 +274,40 @@ def monitors(connection, monitor_id=None):
 def imported_days(connection, monitor, latest):
     with closing(connection.cursor()) as cursor:
         cursor.execute(
-            "SELECT source_date, sample_count, expected_count FROM bqm_import_days "
+            "SELECT source_date, sample_count, expected_count, archive_key FROM bqm_import_days "
             "WHERE bqm_id = %s AND source_date BETWEEN %s AND %s",
             (monitor.id, monitor.collect_from, latest),
         )
-        return {day: (count, expected) for day, count, expected in cursor.fetchall()}
+        return cursor.fetchall()
 
 
-def import_day(connection, monitor, day, readings, archive_key):
+def reading_changes(monitor_id, day, existing, samples):
+    """Validate the combined day before writing new rows or filling missing poll counts."""
+    # Disjoint exports must also agree on the start of each interval.
+    first = samples[0][0]
+    if any((stamp - first) % INTERVAL for stamp in existing):
+        raise DataError(f"readings for {day} do not match the stored 100-second cadence")
+
+    inserts = []
+    enrichments = []
+    for stamp, *values in samples:
+        prior = existing.get(stamp)
+        if prior is None:
+            inserts.append((monitor_id, stamp, day, *values))
+            continue
+
+        # Only the rejected count may be absent from either export.
+        old, new = prior[2], values[2]
+        conflict = old is not None and new is not None and old != new
+        if conflict or prior[:2] != values[:2] or prior[3:] != values[3:]:
+            raise DataError(f"conflicting readings at {stamp.isoformat()} UTC")
+        if old is None and new is not None:
+            enrichments.append((new, monitor_id, stamp))
+    return inserts, enrichments
+
+
+def import_day(connection, monitor, day, readings, archive_key) -> bool:
+    """Merge one day atomically and return whether coverage is complete."""
     samples = resolve_day(readings, monitor.zone)
     expected = expected_samples(day, monitor.zone)
     LOG.debug("BQM %s %s: importing readings into MySQL", monitor.id, day)
@@ -309,19 +323,7 @@ def import_day(connection, monitor, day, readings, archive_key):
                 (monitor.id, day),
             )
             existing = {stamp: values for stamp, *values in cursor.fetchall()}
-            inserts = []
-            enrichments = []
-            for stamp, *values in samples:
-                if stamp not in existing:
-                    inserts.append((monitor.id, stamp, day, *values))
-                    continue
-                prior = existing[stamp]
-                if (prior[:2] != values[:2] or prior[3:] != values[3:]
-                        or (prior[2] is not None and values[2] is not None
-                            and prior[2] != values[2])):
-                    raise DataError(f"conflicting readings at {stamp.isoformat()} UTC")
-                if prior[2] is None and values[2] is not None:
-                    enrichments.append((values[2], monitor.id, stamp))
+            inserts, enrichments = reading_changes(monitor.id, day, existing, samples)
             count = len(existing) + len(inserts)
             if count > expected:
                 raise DataError(f"{count} distinct readings exceed {expected} expected for {day}")
@@ -353,7 +355,7 @@ def import_day(connection, monitor, day, readings, archive_key):
             LOG.warning("BQM %s %s: MySQL rollback failed: %s", monitor.id, day, exc)
         raise
     LOG.info("BQM %s %s imported %s/%s readings", monitor.id, day, count, expected)
-    return count, expected
+    return count == expected
 
 
 def daily_readings(raw, monitor, day):
@@ -363,26 +365,28 @@ def daily_readings(raw, monitor, day):
     return groups[day]
 
 
-def collect_day(connection, archive, spool_dir, monitor, day, *, archived, fetch):
+def collect_day(connection, archive, spool_dir, monitor, day, *, archived, fetch) -> Optional[bool]:
+    """Return day completeness, or None when no daily file is available."""
     key = archive.daily_key(monitor, day)
-    staged = spool_dir / monitor.id / f"{day.isoformat()}.csv"
+    staged = spool_dir / monitor.id / f"{day}.csv"
+    has_staged = staged.is_file()
     if archived:
         LOG.debug("BQM %s %s: reading archived CSV from S3", monitor.id, day)
         raw = archive.read(key, DAILY_LIMIT)
-        if staged.is_file() and read_file(staged, DAILY_LIMIT) != raw:
+        if has_staged and read_file(staged, DAILY_LIMIT) != raw:
             raise DataError(f"staged CSV differs from S3 archive at {key}")
-        readings = daily_readings(raw, monitor, day)
+    elif has_staged:
+        LOG.debug("BQM %s %s: reusing the staged CSV", monitor.id, day)
+        raw = read_file(staged, DAILY_LIMIT)
+    elif fetch:
+        LOG.debug("BQM %s %s: downloading the thinkbroadband CSV", monitor.id, day)
+        raw = download(monitor.csv_url)
     else:
-        if staged.is_file():
-            LOG.debug("BQM %s %s: reusing the staged CSV", monitor.id, day)
-            raw = read_file(staged, DAILY_LIMIT)
-        elif fetch:
-            LOG.debug("BQM %s %s: downloading the thinkbroadband CSV", monitor.id, day)
-            raw = download(monitor.csv_url)
-        else:
-            return None
-        readings = daily_readings(raw, monitor, day)
-        if not staged.is_file():
+        return None
+
+    readings = daily_readings(raw, monitor, day)
+    if not archived:
+        if not has_staged:
             stage_file(staged, raw)
         LOG.debug("BQM %s %s: uploading the original CSV to S3", monitor.id, day)
         archive.put_once(key, raw, DAILY_LIMIT)
@@ -397,48 +401,51 @@ def collect_monitor(connection, archive, spool_dir, monitor, now):
     published = uk_now.time() >= time(0, 30)
     latest = yesterday if published else yesterday - DAY
     if latest < monitor.collect_from:
-        LOG.debug("BQM %s: collection starts on %s", monitor.id, monitor.collect_from)
         return True
-    LOG.debug("BQM %s: checking MySQL for imports through %s", monitor.id, latest)
-    known = imported_days(connection, monitor, latest)
-    # Handle yesterday first while the rolling URL still points at it.
-    days = [latest - offset * DAY for offset in range((latest - monitor.collect_from).days + 1)]
-    pending = [day for day in days if day not in known]
+
+    pending = {latest - i * DAY for i in range((latest - monitor.collect_from).days + 1)}
+    staged = {path.stem for path in (spool_dir / monitor.id).glob("*.csv")}
+    partial = set()
+    for day, count, expected, key in imported_days(connection, monitor, latest):
+        if count != expected:
+            partial.add(day)
+            if key != archive.daily_key(monitor, day):
+                continue  # A daily file can supplement a partial backfill.
+        if day.isoformat() not in staged:
+            pending.discard(day)
+
     missing = []
     failed = False
     try:
-        if pending:
-            LOG.debug("BQM %s: listing S3 archives for %s pending dates", monitor.id, len(pending))
         keys = set(archive.daily_keys(monitor)) if pending else set()
-        listed = True
     except Exception as exc:
         # Still capture yesterday to the local spool if S3 is unavailable.
         LOG.error("BQM %s could not list its S3 archives: %s", monitor.id, exc)
-        keys = set()
-        listed = False
-        failed = True
-    for day in pending:
+        keys = None
+    for day in sorted(pending, reverse=True):  # Capture yesterday before the URL rolls over.
         try:
-            result = collect_day(
+            complete = collect_day(
                 connection, archive, spool_dir, monitor, day,
-                archived=archive.daily_key(monitor, day) in keys,
+                archived=keys is not None and archive.daily_key(monitor, day) in keys,
                 fetch=published and day == yesterday,
             )
-            if result is None and listed:
-                missing.append(day)
-            elif result is not None:
-                known[day] = result
+            if complete is None:
+                if keys is not None and day not in partial:
+                    missing.append(day)
+            elif complete:
+                partial.discard(day)
+            else:
+                partial.add(day)
         except Exception as exc:
             LOG.error("BQM %s %s: %s", monitor.id, day, exc)
             failed = True
     if missing:
         LOG.warning("BQM %s needs backfill for unarchived dates: %s",
                     monitor.id, date_ranges(missing))
-    partial = [day for day, (count, expected) in known.items() if count < expected]
     if partial:
         LOG.warning("BQM %s has %s partial dates (latest %s); see bqm_import_days",
                     monitor.id, len(partial), max(partial))
-    return not (failed or missing or partial)
+    return keys is not None and not (failed or missing or partial)
 
 
 def date_ranges(days):
@@ -463,8 +470,8 @@ def backfill(connection, archive, monitor, path):
     complete = True
     for day, readings in sorted(groups.items()):
         try:
-            count, expected = import_day(connection, monitor, day, readings, key)
-            complete &= count == expected
+            if not import_day(connection, monitor, day, readings, key):
+                complete = False
         except Exception as exc:
             LOG.error("BQM %s backfill for %s: %s", monitor.id, day, exc)
             complete = False
@@ -480,6 +487,24 @@ def run_lock(spool_dir):
         except BlockingIOError as exc:
             raise CollectorBusy from exc
         yield
+
+
+def configured_database():
+    import mysql.connector
+
+    LOG.debug("Connecting to MySQL")
+    return mysql.connector.connect(
+        host=os.environ.get("BQM_DB_HOST", "localhost"),
+        port=int(os.environ.get("BQM_DB_PORT", "3306")),
+        unix_socket=os.environ.get("BQM_DB_SOCKET"),
+        user=os.environ["BQM_DB_USER"],
+        password=os.environ["BQM_DB_PASSWORD"],
+        database=os.environ["BQM_DB_NAME"],
+        autocommit=True,
+        connection_timeout=10,
+        read_timeout=30,
+        write_timeout=30,
+    )
 
 
 def configured_archive():
@@ -507,6 +532,7 @@ def configured_archive():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verbose", action="store_true", help="show step-by-step collector logs")
+    parser.set_defaults(bqm_id=None)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("collect", help="collect yesterday and replay pending daily archives")
     commands.add_parser("new-id", help="print a new monitor ULID")
@@ -521,47 +547,29 @@ def main():
     LOG.setLevel(logging.DEBUG if args.verbose else logging.INFO)
 
     try:
-        LOG.debug("Starting BQM %s", args.command)
-        import mysql.connector
-
         spool_dir = Path(os.environ["BQM_SPOOL_DIR"])
         if not spool_dir.is_absolute():
             raise DataError("BQM_SPOOL_DIR must be an absolute path")
-        with run_lock(spool_dir):
-            LOG.debug("Connecting to MySQL")
-            with closing(mysql.connector.connect(
-                host=os.environ.get("BQM_DB_HOST", "localhost"),
-                port=int(os.environ.get("BQM_DB_PORT", "3306")),
-                unix_socket=os.environ.get("BQM_DB_SOCKET"),
-                user=os.environ["BQM_DB_USER"],
-                password=os.environ["BQM_DB_PASSWORD"],
-                database=os.environ["BQM_DB_NAME"],
-                autocommit=True,
-                connection_timeout=10,
-                read_timeout=30,
-                write_timeout=30,
-            )) as connection:
-                LOG.debug("Reading BQM settings from MySQL")
-                selected = monitors(connection, args.bqm_id if args.command == "backfill" else None)
-                if not selected:
-                    if args.command == "backfill":
-                        raise DataError(f"unknown BQM id {args.bqm_id}")
-                    LOG.info("No enabled BQMs")
-                    return 0
-                LOG.debug("Initializing the S3 client")
-                archive = configured_archive()
+        with run_lock(spool_dir), closing(configured_database()) as connection:
+            selected = monitors(connection, args.bqm_id)
+            if not selected:
                 if args.command == "backfill":
-                    return 0 if backfill(connection, archive, selected[0], args.csv) else 1
-                success = True
-                now = datetime.now(UTC)
-                for monitor in selected:
-                    try:
-                        success &= collect_monitor(connection, archive, spool_dir, monitor, now)
-                    except Exception as exc:
-                        LOG.error("BQM %s: %s", monitor.id, exc)
-                        success = False
-                LOG.debug("Collection finished for %s BQMs, exit status %s", len(selected), 0 if success else 1)
-                return 0 if success else 1
+                    raise DataError(f"unknown BQM id {args.bqm_id}")
+                LOG.info("No enabled BQMs")
+                return 0
+            LOG.debug("Initializing the S3 client")
+            archive = configured_archive()
+            if args.command == "backfill":
+                return 0 if backfill(connection, archive, selected[0], args.csv) else 1
+            success = True
+            now = datetime.now(UTC)
+            for monitor in selected:
+                try:
+                    success &= collect_monitor(connection, archive, spool_dir, monitor, now)
+                except Exception as exc:
+                    LOG.error("BQM %s: %s", monitor.id, exc)
+                    success = False
+            return 0 if success else 1
     except CollectorBusy:
         if args.command == "collect":
             LOG.info("collector already running")

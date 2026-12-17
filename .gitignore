@@ -1,0 +1,7 @@
+.bqm-tools
+.venv312
+awstats
+bqm-dashboard-config.php
+collector.env
+logs
+spool

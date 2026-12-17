@@ -4,7 +4,7 @@ The Python collector archives Broadband Quality Monitor CSVs in S3 and imports t
 
 ## Collector setup
 
-Use Python 3.9+ on Unix. Keep the collector, credentials and spool outside the document root. From the repository root, create a virtual environment and a private copy of [collector-example.env](collector-example.env).
+Use Python 3.10+ on Unix. Keep the collector, credentials and spool outside the document root. From the repository root, create a virtual environment and a private copy of [collector-example.env](collector-example.env).
 
 ```sh
 python3 -m venv .venv
@@ -80,15 +80,6 @@ php tests/dashboard.php
 ```
 
 ## Shared hosting
-
-If Python 3.9 lacks `ensurepip`, bootstrap pip in the virtual environment.
-
-```sh
-python3 -m venv --without-pip .venv &&
-curl -fsSL https://bootstrap.pypa.io/pip/3.9/get-pip.py -o .venv/get-pip.py &&
-.venv/bin/python .venv/get-pip.py &&
-.venv/bin/python -m pip install -r requirements.txt
-```
 
 For older hosts, install [uv](https://docs.astral.sh/uv/guides/install-python/) and Python 3.12 locally with limited concurrency. Substitute `.venv312` for `.venv` in the commands above.
 
